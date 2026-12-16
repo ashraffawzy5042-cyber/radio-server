@@ -72,6 +72,9 @@ const server = http.createServer((req, res) => {
     if (listeners.size >= MAX_LISTENERS) { res.writeHead(503, { "Retry-After": "10" }); return res.end("full"); }
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
+      "Accept-Ranges": "none",
+      "X-Content-Type-Options": "nosniff",
+      "icy-name": "Shobarabeel News",
       "Cache-Control": "no-cache, no-store",
       "Connection": "keep-alive",
       "X-Accel-Buffering": "no",
