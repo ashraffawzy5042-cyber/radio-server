@@ -21,6 +21,7 @@ const listeners = new Set();
 let dj = null;                 // اتصال المذيع الحالي
 let preroll = Buffer.alloc(0);
 let goneTimer = null;
+let recent = Buffer.alloc(0);   // آخر ~30 ثانية للتشخيص (/last.mp3)
 // قياس البث الواصل من المذيع (للتشخيص): بيتحدّث كل 10 ثواني
 const stat = { bytes: 0, last: 0, maxGap: 0, kbps: 0, gap: 0 };
 
@@ -49,6 +50,7 @@ function broadcast(chunk) {
   const now = Date.now();
   if (stat.last) stat.maxGap = Math.max(stat.maxGap, now - stat.last);
   stat.last = now; stat.bytes += chunk.length;
+  recent = Buffer.concat([recent, chunk]); if (recent.length > 192 * 1024) recent = recent.subarray(recent.length - 192 * 1024);
   preroll = Buffer.concat([preroll, chunk]);
   if (preroll.length > PREROLL_BYTES) preroll = preroll.subarray(preroll.length - PREROLL_BYTES);
   for (const res of listeners) {
@@ -65,6 +67,11 @@ const server = http.createServer((req, res) => {
   if (path === "/status" || path === "/") {
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     return res.end(JSON.stringify({ app: "shobarabeel-radio", ok: true, live: !!dj, listeners: listeners.size, inKbps: stat.kbps, maxGapMs: stat.gap }));
+  }
+
+  if (path === "/last.mp3") {
+    res.writeHead(200, { "Content-Type": "audio/mpeg", "Cache-Control": "no-store", "Content-Disposition": "attachment; filename=last.mp3" });
+    return res.end(recent);
   }
 
   if (path === "/live") {
