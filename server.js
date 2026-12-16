@@ -1,89 +1,127 @@
 // سيرفر بث شبرابيل نيوز
-// المذيع (من التطبيق) بيبعت صوت MP3 على /ws  –  والمستمعين بيسمعوا من /live
+// المذيع بيبعت MP3 على /ws (بتوكن Firebase بتاعه) والمستمعين بيسمعوا من /live
 const http = require("http");
 const { WebSocketServer } = require("ws");
+const { createRemoteJWKSet, jwtVerify } = require("jose");
 
-const PORT = process.env.PORT || 8788;
-const FIREBASE_PROJECT = process.env.FIREBASE_PROJECT || "shopra-news-radio";
+const PORT = process.env.PORT || 10000;
+const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "shopra-news-radio";
 const DJ_EMAIL = (process.env.DJ_EMAIL || "dj@shobarabeel.com").toLowerCase();
-const MAX_LISTENERS = +(process.env.MAX_LISTENERS || 400);
-const DEV_NO_AUTH = process.env.DEV_NO_AUTH === "1";   // للتجربة المحلية فقط
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*"; // الأفضل تحط دومين التطبيق بتاعك هنا
+const MAX_LISTENERS = parseInt(process.env.MAX_LISTENERS || "300", 10);
+const MAX_BACKLOG = 512 * 1024;      // لو مستمع نتّه بطيء جداً بنفصله عشان ما يتقلش السيرفر
+const PREROLL_BYTES = 16 * 1024;     // آخر ~3 ثواني بنبعتها للمستمع الجديد عشان يبدأ بسرعة
+const DJ_GONE_MS = 30 * 1000;        // لو المذيع غاب أكتر من 30 ثانية نقفل على المستمعين
 
-const b64u = s => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
-let jwks = null, jwksAt = 0;
-async function getKeys() {
-  if (jwks && Date.now() - jwksAt < 3600e3) return jwks;
-  const r = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
-  jwks = (await r.json()).keys; jwksAt = Date.now();
-  return jwks;
-}
-// التحقق إن التوكن من Firebase وإنه بتاع المذيع بس
-async function verifyDj(token, keysFn = getKeys) {
-  try {
-    const [h, p, sig] = String(token || "").split(".");
-    if (!h || !p || !sig) return false;
-    const head = JSON.parse(b64u(h).toString()), pay = JSON.parse(b64u(p).toString());
-    const now = Date.now() / 1000;
-    if (head.alg !== "RS256") return false;
-    if (pay.aud !== FIREBASE_PROJECT || pay.iss !== "https://securetoken.google.com/" + FIREBASE_PROJECT) return false;
-    if (!pay.sub || pay.exp < now || pay.iat > now + 300) return false;
-    if (String(pay.email || "").toLowerCase() !== DJ_EMAIL) return false;
-    const jwk = (await keysFn()).find(k => k.kid === head.kid);
-    if (!jwk) return false;
-    const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-    return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64u(sig), new TextEncoder().encode(h + "." + p));
-  } catch (e) { return false; }
-}
+const JWKS = createRemoteJWKSet(
+  new URL("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
+);
 
 const listeners = new Set();
-let recent = [], recentBytes = 0, dj = null;
+let dj = null;                 // اتصال المذيع الحالي
+let preroll = Buffer.alloc(0);
+let goneTimer = null;
+
+function cors(res) {
+  res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+}
+
+async function verifyDj(token) {
+  const { payload } = await jwtVerify(token, JWKS, {
+    issuer: "https://securetoken.google.com/" + PROJECT_ID,
+    audience: PROJECT_ID,
+  });
+  const email = String(payload.email || "").toLowerCase();
+  if (email !== DJ_EMAIL) throw new Error("not the DJ");
+  return payload;
+}
+
+function dropListener(res) {
+  listeners.delete(res);
+  try { res.end(); } catch (_) {}
+}
 
 function broadcast(chunk) {
-  recent.push(chunk); recentBytes += chunk.length;
-  while (recentBytes > 16000 && recent.length > 1) recentBytes -= recent.shift().length;   // آخر ~3 ثواني
+  preroll = Buffer.concat([preroll, chunk]);
+  if (preroll.length > PREROLL_BYTES) preroll = preroll.subarray(preroll.length - PREROLL_BYTES);
   for (const res of listeners) {
-    if (res.writableLength > 400000) { try { res.destroy() } catch (e) {} listeners.delete(res); continue; }   // مستمع بطيء جداً
-    try { res.write(chunk) } catch (e) { listeners.delete(res) }
+    if (res.writableLength > MAX_BACKLOG) { res.destroy(); listeners.delete(res); continue; }
+    res.write(chunk);
   }
 }
 
-const cors = { "access-control-allow-origin": "*", "cache-control": "no-store, no-transform" };
 const server = http.createServer((req, res) => {
-  const path = req.url.split("?")[0];
-  if (req.method === "OPTIONS") { res.writeHead(204, { ...cors, "access-control-allow-headers": "*" }); return res.end(); }
+  const path = (req.url || "/").split("?")[0];
+  cors(res);
+  if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+
+  if (path === "/status" || path === "/") {
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    return res.end(JSON.stringify({ app: "shobarabeel-radio", ok: true, live: !!dj, listeners: listeners.size }));
+  }
+
   if (path === "/live") {
-    if (listeners.size >= MAX_LISTENERS) { res.writeHead(503, cors); return res.end("full"); }
-    res.writeHead(200, { ...cors, "content-type": "audio/mpeg", "x-content-type-options": "nosniff", "accept-ranges": "none", "icy-name": "Shobarabeel News" });
-    for (const c of recent) res.write(c);
+    if (!dj) { res.writeHead(404, { "Cache-Control": "no-store" }); return res.end("not live"); }
+    if (listeners.size >= MAX_LISTENERS) { res.writeHead(503, { "Retry-After": "10" }); return res.end("full"); }
+    res.writeHead(200, {
+      "Content-Type": "audio/mpeg",
+      "Cache-Control": "no-cache, no-store",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.socket && res.socket.setNoDelay(true);
+    if (preroll.length) res.write(preroll);
     listeners.add(res);
     req.on("close", () => listeners.delete(res));
     return;
   }
-  if (path === "/status" || path === "/") {
-    res.writeHead(200, { ...cors, "content-type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, dj: !!dj, listeners: listeners.size }));
-  }
-  res.writeHead(404, cors); res.end("not found");
-});
-server.keepAliveTimeout = 0;
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
+  res.writeHead(404); res.end("not found");
+});
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+
 server.on("upgrade", async (req, socket, head) => {
-  const u = new URL(req.url, "http://x");
-  if (u.pathname !== "/ws") return socket.destroy();
-  const ok = DEV_NO_AUTH || await verifyDj(u.searchParams.get("token"));
-  if (!ok) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy(); }
-  wss.handleUpgrade(req, socket, head, ws => {
-    if (dj) { try { dj.close(1000, "replaced") } catch (e) {} }
-    dj = ws;
-    ws.on("message", (data, isBinary) => { if (dj === ws && isBinary) broadcast(Buffer.from(data)); });
-    const gone = () => { if (dj === ws) dj = null; };
-    ws.on("close", gone); ws.on("error", gone);
-  });
+  try {
+    const u = new URL(req.url, "http://x");
+    if (u.pathname !== "/ws") throw new Error("bad path");
+    await verifyDj(u.searchParams.get("token") || "");
+    wss.handleUpgrade(req, socket, head, (ws) => onDj(ws));
+  } catch (e) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+  }
 });
 
-// نبض خفيف للمذيع عشان الاتصال ما يتقفلش من الوسطاء
-setInterval(() => { if (dj && dj.readyState === 1) try { dj.ping() } catch (e) {} }, 25000).unref();
+function onDj(ws) {
+  if (dj && dj !== ws) { try { dj.close(4000, "replaced"); } catch (_) {} }
+  dj = ws;
+  clearTimeout(goneTimer);
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("message", (data, isBinary) => { if (isBinary && dj === ws) broadcast(Buffer.from(data)); });
+  ws.on("close", () => {
+    if (dj !== ws) return;
+    dj = null;
+    goneTimer = setTimeout(() => {
+      if (dj) return;
+      preroll = Buffer.alloc(0);
+      for (const r of [...listeners]) dropListener(r);
+    }, DJ_GONE_MS);
+  });
+  ws.on("error", () => {});
+}
 
-if (require.main === module) server.listen(PORT, () => console.log("Radio server on port " + PORT));
-module.exports = { verifyDj, server, setProject() {} };
+// نبض كل 25 ثانية: بيمنع Render من قفل الاتصال وبيكتشف المذيع لو النت فصل
+setInterval(() => {
+  if (!dj) return;
+  if (!dj.isAlive) return dj.terminate();
+  dj.isAlive = false;
+  try { dj.ping(); } catch (_) {}
+}, 25000);
+
+server.keepAliveTimeout = 0;
+server.requestTimeout = 0;
+server.listen(PORT, () => console.log("radio-server listening on " + PORT));

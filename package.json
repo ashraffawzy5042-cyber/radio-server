@@ -1,9 +1,13 @@
 {
-  "name": "shobarabeel-radio-server",
+  "name": "radio-server",
   "version": "1.0.0",
   "private": true,
+  "description": "Relay server for Shobarabeel News radio",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
   "engines": { "node": ">=20" },
-  "dependencies": { "ws": "^8.18.0" }
+  "dependencies": {
+    "jose": "^5.9.6",
+    "ws": "^8.18.0"
+  }
 }
