@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: shobarabeel-radio
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
