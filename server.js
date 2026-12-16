@@ -10,7 +10,7 @@ const DJ_EMAIL = (process.env.DJ_EMAIL || "dj@shobarabeel.com").toLowerCase();
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*"; // الأفضل تحط دومين التطبيق بتاعك هنا
 const MAX_LISTENERS = parseInt(process.env.MAX_LISTENERS || "300", 10);
 const MAX_BACKLOG = 512 * 1024;      // لو مستمع نتّه بطيء جداً بنفصله عشان ما يتقلش السيرفر
-const PREROLL_BYTES = 16 * 1024;     // آخر ~3 ثواني بنبعتها للمستمع الجديد عشان يبدأ بسرعة
+const PREROLL_BYTES = 40 * 1024;     // آخر ~7 ثواني بنبعتها للمستمع الجديد: بتعمل مخزن صوت بيمنع التقطيع
 const DJ_GONE_MS = 30 * 1000;        // لو المذيع غاب أكتر من 30 ثانية نقفل على المستمعين
 
 const JWKS = createRemoteJWKSet(
@@ -21,6 +21,8 @@ const listeners = new Set();
 let dj = null;                 // اتصال المذيع الحالي
 let preroll = Buffer.alloc(0);
 let goneTimer = null;
+// قياس البث الواصل من المذيع (للتشخيص): بيتحدّث كل 10 ثواني
+const stat = { bytes: 0, last: 0, maxGap: 0, kbps: 0, gap: 0 };
 
 function cors(res) {
   res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
@@ -44,6 +46,9 @@ function dropListener(res) {
 }
 
 function broadcast(chunk) {
+  const now = Date.now();
+  if (stat.last) stat.maxGap = Math.max(stat.maxGap, now - stat.last);
+  stat.last = now; stat.bytes += chunk.length;
   preroll = Buffer.concat([preroll, chunk]);
   if (preroll.length > PREROLL_BYTES) preroll = preroll.subarray(preroll.length - PREROLL_BYTES);
   for (const res of listeners) {
@@ -59,7 +64,7 @@ const server = http.createServer((req, res) => {
 
   if (path === "/status" || path === "/") {
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    return res.end(JSON.stringify({ app: "shobarabeel-radio", ok: true, live: !!dj, listeners: listeners.size }));
+    return res.end(JSON.stringify({ app: "shobarabeel-radio", ok: true, live: !!dj, listeners: listeners.size, inKbps: stat.kbps, maxGapMs: stat.gap }));
   }
 
   if (path === "/live") {
@@ -113,6 +118,12 @@ function onDj(ws) {
   });
   ws.on("error", () => {});
 }
+
+setInterval(() => {
+  stat.kbps = Math.round(stat.bytes * 8 / 10 / 1000); stat.gap = stat.maxGap;
+  if (dj) console.log("in=" + stat.kbps + "kbps maxGap=" + stat.gap + "ms listeners=" + listeners.size);
+  stat.bytes = 0; stat.maxGap = 0;
+}, 10000);
 
 // نبض كل 25 ثانية: بيمنع Render من قفل الاتصال وبيكتشف المذيع لو النت فصل
 setInterval(() => {
